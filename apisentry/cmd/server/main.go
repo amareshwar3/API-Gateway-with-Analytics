@@ -2,7 +2,10 @@ package main
 
 import (
 	"log"
+	"math/rand"
 	"time"
+	"errors"
+	"github.com/amareshwar3/apisentry/internal/resilience"
 	"github.com/gin-gonic/gin"
 	"github.com/gin-contrib/cors"
 	"github.com/amareshwar3/apisentry/internal/config"
@@ -11,6 +14,10 @@ import (
 	"github.com/amareshwar3/apisentry/internal/middleware"
 	"github.com/amareshwar3/apisentry/internal/repository"
 	"github.com/amareshwar3/apisentry/internal/services"
+	"github.com/amareshwar3/apisentry/internal/websocket"
+	"github.com/amareshwar3/apisentry/internal/worker"
+	"github.com/amareshwar3/apisentry/internal/models"
+
 )
 
 func main() {
@@ -19,6 +26,12 @@ func main() {
 
 	db := database.NewPostgres(cfg.DBUrl)
 	redisClient := database.NewRedis(cfg.RedisAddr)
+
+	hub := websocket.NewHub()
+	websocket.StartSubscriber(redisClient, hub)
+
+	logWorker := worker.NewLogWorker(db, redisClient)
+	cb := resilience.NewCircuitBreaker(5, 10*time.Second)
 
 	userRepo := repository.NewUserRepository(db)
 	authService := services.NewAuthService(userRepo, cfg.JWTSecret)
@@ -50,6 +63,18 @@ func main() {
 	// Public Routes
 	r.POST("/register", authHandler.Register)
 	r.POST("/login", authHandler.Login)
+	r.GET("/ws", websocket.ServeWS(hub))
+	r.POST("/simulate-log", func(c *gin.Context) {
+		entry := &models.APILog{
+			Endpoint: "/test",
+			Status:   200,
+		}
+
+		logWorker.ProcessLog(entry)
+
+		c.JSON(200, gin.H{"message": "log processed"})
+	})
+
 
 	// Protected Routes
 	protected := r.Group("/api")
@@ -95,6 +120,32 @@ func main() {
 				"message": "protected data",
 			})
 		})
+
+		gateway.GET("/external", func(c *gin.Context) {
+			err := cb.Call(func() error {
+
+				// Simulate random failure
+				if rand.Intn(2) == 0 {
+					return errors.New("external service failed")
+				}
+
+				return nil
+			})
+
+			if err != nil {
+				c.JSON(503, gin.H{
+					"error": err.Error(),
+					"state": cb.State(),
+				})
+				return
+			}
+
+			c.JSON(200, gin.H{
+				"message": "external call success",
+				"state":   cb.State(),
+			})
+		})
+
 	}
 
 
